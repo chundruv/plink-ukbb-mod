@@ -5479,12 +5479,20 @@ typedef struct MergeWriterStruct {
   PgenVariant pgv_readbuf;
 
   uintptr_t* unlocked_set;
-  // "--merge-mode nm-match" only
+  // "--merge-mode nm-match" and "--merge-mode nm-nonref-match" only
   uintptr_t* unlocked_missing_set;
 
-  // "--merge-mode nm-match"-specific temporary buffers
+  // "--merge-mode nm-match"/"nm-nonref-match"-specific temporary buffers
   uintptr_t* clobber_sample_span;
   uintptr_t* unlocked_dbl_nonmissing_sample_span;
+
+  // "--merge-mode nm-nonref-match" only: samples whose hom-ref call was
+  // replaced by the incoming non-ref call (promoted_set), or whose non-ref
+  // call was kept over an incoming hom-ref call (kept_set), in the current
+  // comparison iteration.  Their phase/dosage/multiallelic fields are copied
+  // across before comparison so that those fields don't register a conflict.
+  uintptr_t* promoted_set;
+  uintptr_t* kept_set;
 
   // Buffers supporting efficient clobber when only some of the currently-read
   // samples qualify.
@@ -5611,13 +5619,32 @@ PglErr LoadTmpLockMask(const PgenVariant* pgvp, uint32_t read_variant_uidx, uint
 // Fills write_locked for a variant copied from a single record.
 // covered_span (nullptr = every sample) and tmp_mask (see LoadTmpLockMask(),
 // nullptr = empty) are in write-sample space.
+// compare_mask &= ~(field_present & ~kept_set): for samples whose call was
+// kept over an incoming hom-ref call (nm-nonref-match), a field that only
+// our side has is not a conflict.  kept_set may be nullptr.
+static inline void InvmaskExceptKept(const uintptr_t* field_present, const uintptr_t* kept_set, uint32_t word_ct, uintptr_t* compare_mask) {
+  if (!kept_set) {
+    BitvecInvmask(field_present, word_ct, compare_mask);
+    return;
+  }
+  for (uint32_t widx = 0; widx != word_ct; ++widx) {
+    compare_mask[widx] &= (~field_present[widx]) | kept_set[widx];
+  }
+}
+
+// nm-nonref-match is nm-match plus a rule for hom-ref vs. non-ref conflicts,
+// so it shares nm-match's missingness and locking behavior.
+static inline uint32_t MergeModeIsNmMatch(MergeMode merge_mode) {
+  return (merge_mode == kMergeModeNmMatch) || (merge_mode == kMergeModeNmNonrefMatch);
+}
+
 void SetWriteLockedFromSingle(const uintptr_t* genovec, const uintptr_t* dosage_present, const uintptr_t* covered_span, const uintptr_t* tmp_mask, uint32_t write_sample_ct, MergeMode merge_mode, uintptr_t* write_locked) {
   const uint32_t write_sample_ctl = BitCtToWordCt(write_sample_ct);
   if (merge_mode == kMergeModeNmFirst) {
     ZeroWArr(write_sample_ctl, write_locked);
     return;
   }
-  if (merge_mode == kMergeModeNmMatch) {
+  if (MergeModeIsNmMatch(merge_mode)) {
     if (tmp_mask) {
       memcpy(write_locked, tmp_mask, write_sample_ctl * sizeof(intptr_t));
     } else {
@@ -5790,7 +5817,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
           if (merge_mode == kMergeModeNmFirst) {
             unlocked_ct = PopcountWords(missingness, write_sample_ctl);
           } else {
-            // kMergeModeNmMatch
+            // kMergeModeNmMatch or kMergeModeNmNonrefMatch
             SetAllBits(write_sample_ct, mwp->unlocked_set);
             unlocked_ct = write_sample_ct;
             if (tmp_mask) {
@@ -5980,7 +6007,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             if (merge_mode == kMergeModeNmFirst) {
               unlocked_ct = PopcountWords(missingness, write_sample_ctl);
             } else {
-              // kMergeModeNmMatch
+              // kMergeModeNmMatch or kMergeModeNmNonrefMatch
               SetAllBits(write_sample_ct, mwp->unlocked_set);
               unlocked_ct = write_sample_ct;
               if (tmp_mask) {
@@ -6240,7 +6267,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         }
         if (nonempty) {
           const uintptr_t* tmp_mask = mwp->tmp_write_mask;
-          if (merge_mode == kMergeModeNmMatch) {
+          if (MergeModeIsNmMatch(merge_mode)) {
             // Locked-missing values stay locked.
             BitvecInvmask(tmp_mask, write_sample_ctl, unlocked_set);
             BitvecInvmask(tmp_mask, write_sample_ctl, unlocked_missing_set);
@@ -6328,7 +6355,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         BitvecAndCopy(unlocked_missing_set, sample_span, write_sample_ctl, clobber_sample_span);
         clobber_sample_ct = PopcountWords(clobber_sample_span, write_sample_ctl);
       }
-      if ((merge_mode == kMergeModeNmMatch) && (clobber_sample_ct != read_sample_ct)) {
+      if (MergeModeIsNmMatch(merge_mode) && (clobber_sample_ct != read_sample_ct)) {
         // Need to scan some samples for conflicts (clearing unlocked_set bit
         // whenever one exists), and maybe clobber some others.
         // Number of samples involved is likely to be a large fraction of
@@ -6401,15 +6428,60 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         uintptr_t* compare_mask = mwp->mask_buf;
         memcpy(compare_mask, unlocked_dbl_nonmissing_sample_span, write_sample_ctl * sizeof(intptr_t));
         Halfword* compare_mask_hwalias = R_CAST(Halfword*, compare_mask);
-        for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
-          Halfword compare_mask_hw = compare_mask_hwalias[widx];
-          if (!compare_mask_hw) {
-            continue;
+        if (merge_mode == kMergeModeNmNonrefMatch) {
+          // nm-nonref-match: when a conflict is between hom-ref (00) and a
+          // non-ref genotype (01 or 10), the non-ref call wins.  Only a
+          // conflict between two different non-ref genotypes is treated as a
+          // true conflict (which sets the genotype to missing).
+          Halfword* promoted_hwalias = R_CAST(Halfword*, mwp->promoted_set);
+          Halfword* kept_hwalias = R_CAST(Halfword*, mwp->kept_set);
+          for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
+            Halfword compare_mask_hw = compare_mask_hwalias[widx];
+            if (!compare_mask_hw) {
+              promoted_hwalias[widx] = 0;
+              kept_hwalias[widx] = 0;
+              continue;
+            }
+            const uintptr_t r_geno = r_genovec[widx];
+            const uintptr_t w_geno = genovec[widx];
+            const uintptr_t diff_bits = r_geno ^ w_geno;
+            const uintptr_t any_diff = (diff_bits | (diff_bits >> 1)) & kMask5555;
+            if (!any_diff) {
+              promoted_hwalias[widx] = 0;
+              kept_hwalias[widx] = 0;
+              continue;
+            }
+            // Restrict to samples actually in compare_mask.
+            const uintptr_t compare_expanded = UnpackHalfwordToWord(compare_mask_hw);
+            const uintptr_t any_diff_in_mask = any_diff & compare_expanded;
+            // Identify which samples are non-ref (any bit set in their nyp).
+            const uintptr_t w_is_nonref = (w_geno | (w_geno >> 1)) & kMask5555;
+            const uintptr_t r_is_nonref = (r_geno | (r_geno >> 1)) & kMask5555;
+            // True conflict: both are non-ref and they differ.
+            const uintptr_t true_conflict = any_diff_in_mask & w_is_nonref & r_is_nonref;
+            const Halfword true_conflict_hw = PackWordToHalfwordMask5555(true_conflict | (true_conflict << 1));
+            compare_mask_hwalias[widx] = compare_mask_hw & (~true_conflict_hw);
+            // Promote: w is ref (00) and r is non-ref -> update genovec to r.
+            const uintptr_t promote_mask = any_diff_in_mask & (~w_is_nonref) & r_is_nonref;
+            if (promote_mask) {
+              const uintptr_t promote_full = promote_mask | (promote_mask << 1);
+              genovec[widx] = (w_geno & ~promote_full) | (r_geno & promote_full);
+            }
+            promoted_hwalias[widx] = PackWordToHalfwordMask5555(promote_mask);
+            // Keep: w is non-ref and r is ref -> genovec unchanged.
+            const uintptr_t keep_mask = any_diff_in_mask & w_is_nonref & (~r_is_nonref);
+            kept_hwalias[widx] = PackWordToHalfwordMask5555(keep_mask);
           }
-          const uintptr_t new_geno_word = r_genovec[widx];
-          const uintptr_t diff_bits = new_geno_word ^ genovec[widx];
-          const Halfword diff_hw = PackWordToHalfwordMask5555(diff_bits | (diff_bits >> 1));
-          compare_mask_hwalias[widx] = compare_mask_hw & (~diff_hw);
+        } else {
+          for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
+            Halfword compare_mask_hw = compare_mask_hwalias[widx];
+            if (!compare_mask_hw) {
+              continue;
+            }
+            const uintptr_t diff_bits = r_genovec[widx] ^ genovec[widx];
+            const Halfword diff_hw = PackWordToHalfwordMask5555(diff_bits | (diff_bits >> 1));
+            compare_mask_hwalias[widx] = compare_mask_hw & (~diff_hw);
+          }
         }
         // possible todo: check if performance gain from switching to single
         // compare+clobber loops is significant
@@ -6428,6 +6500,12 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             uintptr_t* r_patch_01_set = compare_pgvp->patch_01_set;
             AlleleCode* r_patch_01_dense = compare_pgvp->patch_01_vals;
             CopyAndPermute8bitDense(pgvp->patch_01_set, pgvp->patch_01_vals, old_sample_idx_to_new, write_sample_ct, pgvp->patch_01_ct, r_patch_01_set, r_patch_01_dense);
+            if (mwp->promoted_set) {
+              Update8bitDense(mwp->promoted_set, r_patch_01_set, r_patch_01_dense, write_sample_ctl, patch_01_set, patch_01_dense);
+            }
+            if (mwp->kept_set) {
+              Update8bitDense(mwp->kept_set, patch_01_set, patch_01_dense, write_sample_ctl, r_patch_01_set, r_patch_01_dense);
+            }
             Compare8bitDense(r_patch_01_set, r_patch_01_dense, patch_01_set, patch_01_dense, write_sample_ctl, compare_mask);
             if (clobber_sample_ct) {
               Update8bitDense(clobber_sample_span, r_patch_01_set, r_patch_01_dense, write_sample_ctl, patch_01_set, patch_01_dense);
@@ -6436,18 +6514,24 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             // Anything which is currently marked as multiallelic ref-altx, and
             // is in the current comparison set, must be a mismatch since there
             // isn't a single multiallelic ref-altx in the current source.
-            BitvecInvmask(patch_01_set, write_sample_ctl, compare_mask);
+            InvmaskExceptKept(patch_01_set, mwp->kept_set, write_sample_ctl, compare_mask);
           }
           if (pgvp->patch_10_ct) {
             uintptr_t* r_patch_10_set = compare_pgvp->patch_10_set;
             AlleleCode* r_patch_10_dense = compare_pgvp->patch_10_vals;
             CopyAndPermute16bitDense(pgvp->patch_10_set, pgvp->patch_10_vals, old_sample_idx_to_new, write_sample_ct, pgvp->patch_10_ct, r_patch_10_set, r_patch_10_dense);
+            if (mwp->promoted_set) {
+              Update16bitDense(mwp->promoted_set, r_patch_10_set, r_patch_10_dense, write_sample_ctl, patch_10_set, patch_10_dense);
+            }
+            if (mwp->kept_set) {
+              Update16bitDense(mwp->kept_set, patch_10_set, patch_10_dense, write_sample_ctl, r_patch_10_set, r_patch_10_dense);
+            }
             Compare16bitDense(r_patch_10_set, r_patch_10_dense, patch_10_set, patch_10_dense, write_sample_ctl, compare_mask);
             if (clobber_sample_ct) {
               Update16bitDense(clobber_sample_span, r_patch_10_set, r_patch_10_dense, write_sample_ctl, patch_10_set, patch_10_dense);
             }
           } else {
-            BitvecInvmask(patch_10_set, write_sample_ctl, compare_mask);
+            InvmaskExceptKept(patch_10_set, mwp->kept_set, write_sample_ctl, compare_mask);
           }
         }
         if (phasepresent) {
@@ -6455,6 +6539,31 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             uintptr_t* r_phasepresent = compare_pgvp->phasepresent;
             uintptr_t* r_phaseinfo = compare_pgvp->phaseinfo;
             CopyAndPermuteHphase(pgvp->phasepresent, pgvp->phaseinfo, old_sample_idx_to_new, write_sample_ctl, pgvp->phasepresent_ct, r_phasepresent, r_phaseinfo);
+            // For nm-nonref-match: update phase for promoted samples (which
+            // were hom-ref and thus had no phase) before the comparison, so
+            // the comparison sees consistent data.
+            if (mwp->promoted_set) {
+              for (uint32_t widx = 0; widx != write_sample_ctl; ++widx) {
+                const uintptr_t promoted_word = mwp->promoted_set[widx];
+                if (!promoted_word) {
+                  continue;
+                }
+                // Promoted samples were ref: clear old phase, copy read's.
+                phasepresent[widx] = (phasepresent[widx] & ~promoted_word) | (r_phasepresent[widx] & promoted_word);
+                phaseinfo[widx] = (phaseinfo[widx] & ~promoted_word) | (r_phaseinfo[widx] & promoted_word);
+              }
+            }
+            if (mwp->kept_set) {
+              // Kept samples: the incoming call was ref, so use our phase.
+              for (uint32_t widx = 0; widx != write_sample_ctl; ++widx) {
+                const uintptr_t kept_word = mwp->kept_set[widx];
+                if (!kept_word) {
+                  continue;
+                }
+                r_phasepresent[widx] = (r_phasepresent[widx] & ~kept_word) | (phasepresent[widx] & kept_word);
+                r_phaseinfo[widx] = (r_phaseinfo[widx] & ~kept_word) | (phaseinfo[widx] & kept_word);
+              }
+            }
             for (uint32_t widx = 0; widx != write_sample_ctl; ++widx) {
               uintptr_t compare_word = compare_mask[widx];
               if (!compare_word) {
@@ -6481,7 +6590,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
               }
             }
           } else {
-            BitvecInvmask(phasepresent, write_sample_ctl, compare_mask);
+            InvmaskExceptKept(phasepresent, mwp->kept_set, write_sample_ctl, compare_mask);
           }
         }
         if (dosage_present) {
@@ -6489,24 +6598,36 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
             uintptr_t* r_dosage_present = compare_pgvp->dosage_present;
             uint16_t* r_dosage_dense = compare_pgvp->dosage_main;
             CopyAndPermute16bitDense(pgvp->dosage_present, pgvp->dosage_main, old_sample_idx_to_new, write_sample_ct, pgvp->dosage_ct, r_dosage_present, r_dosage_dense);
+            if (mwp->promoted_set) {
+              Update16bitDense(mwp->promoted_set, r_dosage_present, r_dosage_dense, write_sample_ctl, dosage_present, dosage_dense);
+            }
+            if (mwp->kept_set) {
+              Update16bitDense(mwp->kept_set, dosage_present, dosage_dense, write_sample_ctl, r_dosage_present, r_dosage_dense);
+            }
             Compare16bitDense(r_dosage_present, r_dosage_dense, dosage_present, dosage_dense, write_sample_ctl, compare_mask);
             if (clobber_sample_ct) {
               Update16bitDense(clobber_sample_span, r_dosage_present, r_dosage_dense, write_sample_ctl, dosage_present, dosage_dense);
             }
           } else {
-            BitvecInvmask(dosage_present, write_sample_ctl, compare_mask);
+            InvmaskExceptKept(dosage_present, mwp->kept_set, write_sample_ctl, compare_mask);
           }
           if (dphase_present) {
             if (pgvp->dphase_ct) {
               uintptr_t* r_dphase_present = compare_pgvp->dphase_present;
               int16_t* r_dphase_dense = compare_pgvp->dphase_delta;
               CopyAndPermute16bitDense(pgvp->dphase_present, pgvp->dphase_delta, old_sample_idx_to_new, write_sample_ct, pgvp->dphase_ct, r_dphase_present, r_dphase_dense);
+              if (mwp->promoted_set) {
+                Update16bitDense(mwp->promoted_set, r_dphase_present, r_dphase_dense, write_sample_ctl, dphase_present, dphase_dense);
+              }
+              if (mwp->kept_set) {
+                Update16bitDense(mwp->kept_set, dphase_present, dphase_dense, write_sample_ctl, r_dphase_present, r_dphase_dense);
+              }
               Compare16bitDense(r_dphase_present, r_dphase_dense, dphase_present, dphase_dense, write_sample_ctl, compare_mask);
               if (clobber_sample_ct) {
                 Update16bitDense(clobber_sample_span, r_dphase_present, r_dphase_dense, write_sample_ctl, dphase_present, dphase_dense);
               }
             } else {
-              BitvecInvmask(dphase_present, write_sample_ctl, compare_mask);
+              InvmaskExceptKept(dphase_present, mwp->kept_set, write_sample_ctl, compare_mask);
             }
           }
         }
@@ -6674,7 +6795,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
         }
       }
     }
-    if (merge_mode == kMergeModeNmMatch) {
+    if (MergeModeIsNmMatch(merge_mode)) {
       const Halfword* unlocked_set_hwalias = R_CAST(Halfword*, unlocked_set);
       for (uint32_t widx = 0; widx != write_sample_ctl2; ++widx) {
         const Halfword locked_hw = ~unlocked_set_hwalias[widx];
@@ -6701,7 +6822,7 @@ PglErr MergePgenVariant(SamePosPvarRecord** same_id_records, const AlleleCode* m
     if (write_locked) {
       if (merge_mode == kMergeModeNmFirst) {
         ZeroWArr(write_sample_ctl, write_locked);
-      } else if (merge_mode == kMergeModeNmMatch) {
+      } else if (MergeModeIsNmMatch(merge_mode)) {
         BitvecInvertCopy(unlocked_set, write_sample_ctl, write_locked);
         ZeroTrailingBits(write_sample_ct, write_locked);
       } else {
@@ -7235,11 +7356,19 @@ PglErr PmergeConcat(const PmergeInfo* pmip, const SampleIdInfo* siip, const ChrI
     mw.unlocked_missing_set = nullptr;
     mw.clobber_sample_span = nullptr;
     mw.unlocked_dbl_nonmissing_sample_span = nullptr;
-    if (pmip->merge_mode == kMergeModeNmMatch) {
+    mw.promoted_set = nullptr;
+    mw.kept_set = nullptr;
+    if (MergeModeIsNmMatch(pmip->merge_mode)) {
       if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_missing_set) ||
                    bigstack_alloc_w(sample_ctl, &mw.clobber_sample_span) ||
                    bigstack_alloc_w(sample_ctl, &mw.unlocked_dbl_nonmissing_sample_span))) {
         goto PmergeConcat_ret_NOMEM;
+      }
+      if (pmip->merge_mode == kMergeModeNmNonrefMatch) {
+        if (unlikely(bigstack_alloc_w(sample_ctl, &mw.promoted_set) ||
+                     bigstack_alloc_w(sample_ctl, &mw.kept_set))) {
+          goto PmergeConcat_ret_NOMEM;
+        }
       }
     }
     mw.merge_mode = pmip->merge_mode;
@@ -8578,11 +8707,19 @@ PglErr PmergePassSingle(const PmergeInfo* pmip, const SampleIdInfo* siip, const 
     mw.unlocked_missing_set = nullptr;
     mw.clobber_sample_span = nullptr;
     mw.unlocked_dbl_nonmissing_sample_span = nullptr;
-    if (pmip->merge_mode == kMergeModeNmMatch) {
+    mw.promoted_set = nullptr;
+    mw.kept_set = nullptr;
+    if (MergeModeIsNmMatch(pmip->merge_mode)) {
       if (unlikely(bigstack_alloc_w(sample_ctl, &mw.unlocked_missing_set) ||
                    bigstack_alloc_w(sample_ctl, &mw.clobber_sample_span) ||
                    bigstack_alloc_w(sample_ctl, &mw.unlocked_dbl_nonmissing_sample_span))) {
         goto PmergePassSingle_ret_NOMEM;
+      }
+      if (pmip->merge_mode == kMergeModeNmNonrefMatch) {
+        if (unlikely(bigstack_alloc_w(sample_ctl, &mw.promoted_set) ||
+                     bigstack_alloc_w(sample_ctl, &mw.kept_set))) {
+          goto PmergePassSingle_ret_NOMEM;
+        }
       }
     }
     mw.merge_mode = pmip->merge_mode;

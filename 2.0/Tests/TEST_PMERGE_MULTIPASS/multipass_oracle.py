@@ -335,7 +335,7 @@ def main():
             for fs in filesets:
                 f.write(os.path.basename(fs.prefix) + "\n")
         flags = ["--pmerge-list-dir", workdir]
-        flags += ["--merge-mode", rng.choice(["nm-match", "nm-first", "first"])]
+        flags += ["--merge-mode", rng.choice(["nm-match", "nm-first", "first", "nm-nonref-match"])]
         flags += ["--merge-qual-mode", rng.choice(["nm-match", "nm-first", "first", "min"])]
         flags += ["--merge-filter-mode", rng.choice(["nm-match", "nm-first", "first", "np-union"])]
         flags += ["--merge-info-mode", rng.choice(["nm-match", "nm-first", "first"])]

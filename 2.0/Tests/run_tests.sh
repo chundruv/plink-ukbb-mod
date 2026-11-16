@@ -693,4 +693,9 @@ cd TEST_VCF_ALLOW_NO_VARS
 cd ..
 echo "TEST_VCF_ALLOW_NO_VARS passed."
 
+cd TEST_PMERGE_NM_NONREF_MATCH
+./run_tests.sh $d $2 $3 > TEST_PMERGE_NM_NONREF_MATCH.log
+cd ..
+echo "TEST_PMERGE_NM_NONREF_MATCH passed."
+
 echo "All tests passed."
