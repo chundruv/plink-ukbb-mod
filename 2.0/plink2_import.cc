@@ -837,7 +837,7 @@ uint32_t GetVcfFormatPosition(const char* __restrict needle, const char* format_
   }
 }
 
-uint32_t VcfQualScanInit1(const char* format_start, const char* format_end, int32_t vcf_min_gq, int32_t vcf_min_dp, int32_t vcf_max_dp, uint32_t dp_is_lad, STD_ARRAY_REF(uint32_t, 2) qual_field_idxs) {
+uint32_t VcfQualScanInit1(const char* format_start, const char* format_end, int32_t vcf_min_gq, uint32_t depth_active, uint32_t dp_is_lad, STD_ARRAY_REF(uint32_t, 2) qual_field_idxs) {
   uint32_t qual_exists = 0;
   qual_field_idxs[0] = UINT32_MAX;
   qual_field_idxs[1] = UINT32_MAX;
@@ -845,7 +845,7 @@ uint32_t VcfQualScanInit1(const char* format_start, const char* format_end, int3
     qual_field_idxs[0] = GetVcfFormatPosition("GQ", format_start, format_end, 2);
     qual_exists = (qual_field_idxs[0] != UINT32_MAX);
   }
-  if ((vcf_min_dp >= 0) || (vcf_max_dp != 0x7fffffff)) {
+  if (depth_active) {
     qual_field_idxs[1] = GetVcfFormatPosition(dp_is_lad? "LAD" : "DP", format_start, format_end, 2 + dp_is_lad);
     if (qual_field_idxs[1] != UINT32_MAX) {
       qual_exists = 1;
@@ -854,17 +854,14 @@ uint32_t VcfQualScanInit1(const char* format_start, const char* format_end, int3
   return qual_exists;
 }
 
-uint32_t VcfQualScanInit2(STD_ARRAY_KREF(uint32_t, 2) qual_field_idxs, STD_ARRAY_KREF(int32_t, 2) qual_mins, STD_ARRAY_KREF(int32_t, 2) qual_maxs, STD_ARRAY_REF(uint32_t, 2) qual_field_skips, STD_ARRAY_REF(int32_t, 2) qual_line_mins, STD_ARRAY_REF(int32_t, 2) qual_line_maxs, uint32_t dp_is_lad, uint32_t* lad_slot_ptr, int32_t* lad_hap_min_ptr) {
+uint32_t VcfQualScanInit2(STD_ARRAY_KREF(uint32_t, 2) qual_field_idxs, STD_ARRAY_KREF(int32_t, 2) qual_mins, STD_ARRAY_KREF(int32_t, 2) qual_maxs, STD_ARRAY_REF(uint32_t, 2) qual_field_skips, STD_ARRAY_REF(int32_t, 2) qual_line_mins, STD_ARRAY_REF(int32_t, 2) qual_line_maxs, uint32_t* depth_slot_ptr) {
   // handcoded for now, but can be switched to a std::sort call if necessary
   const uint32_t gq_field_idx = qual_field_idxs[0];
   uint32_t dp_field_idx = qual_field_idxs[1];
   uint32_t qual_field_ct = 0;
-  *lad_slot_ptr = UINT32_MAX;
-  *lad_hap_min_ptr = (qual_mins[1] > 0)? ((qual_mins[1] + 1) / 2) : qual_mins[1];
+  *depth_slot_ptr = UINT32_MAX;
   if (dp_field_idx < gq_field_idx) {
-    if (dp_is_lad) {
-      *lad_slot_ptr = 0;
-    }
+    *depth_slot_ptr = 0;
     qual_field_skips[0] = dp_field_idx;
     qual_line_mins[0] = qual_mins[1];
     qual_line_maxs[0] = qual_maxs[1];
@@ -877,9 +874,7 @@ uint32_t VcfQualScanInit2(STD_ARRAY_KREF(uint32_t, 2) qual_field_idxs, STD_ARRAY
     qual_line_maxs[qual_field_ct] = 0x7fffffff;
     ++qual_field_ct;
     if (dp_field_idx != UINT32_MAX) {
-      if (dp_is_lad) {
-        *lad_slot_ptr = qual_field_ct;
-      }
+      *depth_slot_ptr = qual_field_ct;
       qual_field_skips[qual_field_ct] = dp_field_idx;
       qual_line_mins[qual_field_ct] = qual_mins[1];
       qual_line_maxs[qual_field_ct] = qual_maxs[1];
@@ -895,11 +890,21 @@ uint32_t VcfQualScanInit2(STD_ARRAY_KREF(uint32_t, 2) qual_field_idxs, STD_ARRAY
 // These values are constant over a single VCF line, and relevant to parsing
 // inner loop(s).  VcfImportBaseContext covers what's needed for dosageless
 // import, while VcfImportContext covers the general case.
+// File-level settings for the per-genotype depth check (FORMAT/DP, or the sum
+// of FORMAT/LAD).  Diploid bounds are in qual_line_mins/qual_line_maxs.
+typedef struct VcfDepthParamsStruct {
+  uint32_t is_lad;
+  uint32_t lad_missing_pass;
+  int32_t hap_min;
+  int32_t hap_max;
+} VcfDepthParams;
+
 typedef struct VcfImportContextBaseStruct {
   // constant across file
   uint32_t sample_ct;
   VcfHalfCall halfcall_mode;
   uint32_t error_on_polyploid;
+  VcfDepthParams qual_depth;
 
   // line-specific
   uint32_t gt_exists;
@@ -907,8 +912,7 @@ typedef struct VcfImportContextBaseStruct {
   STD_ARRAY_DECL(int32_t, 2, qual_line_mins);
   STD_ARRAY_DECL(int32_t, 2, qual_line_maxs);
   uint32_t qual_field_ct;  // must be set to zero if no qual fields
-  uint32_t qual_lad_slot = UINT32_MAX;
-  int32_t qual_lad_hap_min = 0;
+  uint32_t qual_depth_slot = UINT32_MAX;  // UINT32_MAX if no depth field
 } VcfImportBaseContext;
 
 typedef struct VcfImportContext {
@@ -925,12 +929,15 @@ typedef struct VcfImportContext {
 } VcfImportContext;
 
 // Sum of comma-separated FORMAT/LAD values; '.' entries count as 0.
-static inline BoolErr ScanLadSum(const char* str, int32_t* sum_ptr) {
+// *nonmissing_ptr is set iff at least one entry is not '.'.
+static inline BoolErr ScanLadSum(const char* str, int32_t* sum_ptr, uint32_t* nonmissing_ptr) {
   const unsigned char* iter = R_CAST(const unsigned char*, str);
   uint64_t sum = 0;
+  uint32_t nonmissing = 0;
   for (; ; ++iter) {
     uint32_t cur_digit = ctou32(*iter) - 48;
     if (cur_digit < 10) {
+      nonmissing = 1;
       uint64_t cur_val = cur_digit;
       while ((cur_digit = ctou32(*(++iter)) - 48) < 10) {
         cur_val = cur_val * 10 + cur_digit;
@@ -949,6 +956,7 @@ static inline BoolErr ScanLadSum(const char* str, int32_t* sum_ptr) {
     }
   }
   *sum_ptr = (sum > 0x7fffffff)? 0x7fffffff : S_CAST(int32_t, sum);
+  *nonmissing_ptr = nonmissing;
   return 0;
 }
 
@@ -961,27 +969,35 @@ static inline uint32_t VcfGtIsHaploidLong(const char* gt_start) {
 }
 
 // returns 1 if a quality check failed
-uint32_t VcfCheckQuals(STD_ARRAY_KREF(uint32_t, 2) qual_field_skips, STD_ARRAY_KREF(int32_t, 2) qual_line_mins, STD_ARRAY_KREF(int32_t, 2) qual_line_maxs, const char* gtext_iter, const char* gtext_end, uint32_t qual_field_ct, uint32_t qual_lad_slot, int32_t qual_lad_hap_min, uint32_t is_haploid) {
+uint32_t VcfCheckQuals(STD_ARRAY_KREF(uint32_t, 2) qual_field_skips, STD_ARRAY_KREF(int32_t, 2) qual_line_mins, STD_ARRAY_KREF(int32_t, 2) qual_line_maxs, const char* gtext_iter, const char* gtext_end, uint32_t qual_field_ct, uint32_t qual_depth_slot, const VcfDepthParams* qual_depthp, uint32_t is_haploid) {
   for (uint32_t slot_idx = 0; slot_idx != qual_field_ct; ++slot_idx) {
     const uint32_t cur_skip = qual_field_skips[slot_idx];
     if (cur_skip) {
       gtext_iter = AdvToNthDelimChecked(gtext_iter, gtext_end, cur_skip, ':');
       if (!gtext_iter) {
-        // absent LAD is treated as 0
-        if ((qual_lad_slot != UINT32_MAX) && (qual_lad_slot >= slot_idx)) {
-          return (0 < (is_haploid? qual_lad_hap_min : qual_line_mins[qual_lad_slot]));
+        // Remaining fields are absent for this sample.  An absent DP passes;
+        // an absent LAD is treated as 0 unless 'missing-pass' was given.
+        if ((qual_depth_slot != UINT32_MAX) && (qual_depth_slot >= slot_idx) && qual_depthp->is_lad && (!qual_depthp->lad_missing_pass)) {
+          return (0 < (is_haploid? qual_depthp->hap_min : qual_line_mins[qual_depth_slot]));
         }
         return 0;
       }
       ++gtext_iter;
     }
     int32_t ii;
-    if (slot_idx == qual_lad_slot) {
-      if (!ScanLadSum(gtext_iter, &ii)) {
-        const int32_t cur_min = is_haploid? qual_lad_hap_min : qual_line_mins[slot_idx];
-        if ((ii < cur_min) || (ii > qual_line_maxs[slot_idx])) {
-          return 1;
+    if (slot_idx == qual_depth_slot) {
+      if (qual_depthp->is_lad) {
+        uint32_t nonmissing;
+        if (ScanLadSum(gtext_iter, &ii, &nonmissing) || ((!nonmissing) && qual_depthp->lad_missing_pass)) {
+          continue;
         }
+      } else if (ScanInt32(gtext_iter, &ii)) {
+        continue;
+      }
+      const int32_t cur_min = is_haploid? qual_depthp->hap_min : qual_line_mins[slot_idx];
+      const int32_t cur_max = is_haploid? qual_depthp->hap_max : qual_line_maxs[slot_idx];
+      if ((ii < cur_min) || (ii > cur_max)) {
+        return 1;
       }
     } else if ((!ScanInt32(gtext_iter, &ii)) && ((ii < qual_line_mins[slot_idx]) || (ii > qual_line_maxs[slot_idx]))) {
       return 1;
@@ -1220,8 +1236,8 @@ VcfParseErr VcfScanBiallelicHdsLine(const VcfImportContext* vicp, const char* fo
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vicp->vibc.qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vicp->vibc.qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vicp->vibc.qual_line_maxs;
-  const uint32_t qual_lad_slot = vicp->vibc.qual_lad_slot;
-  const int32_t qual_lad_hap_min = vicp->vibc.qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vicp->vibc.qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vicp->vibc.qual_depth);
   const uint32_t qual_field_ct = vicp->vibc.qual_field_ct;
 
   const uint32_t dosage_erase_halfdist = vicp->dosage_erase_halfdist;
@@ -1239,7 +1255,7 @@ VcfParseErr VcfScanBiallelicHdsLine(const VcfImportContext* vicp, const char* fo
     }
     dosagescan_iter = cur_gtext_end;
     const uint32_t qual_haploid = gt_exists && (cur_gtext_start[1] != '/') && (cur_gtext_start[1] != '|');
-    if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, cur_gtext_start, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+    if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, cur_gtext_start, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
       continue;
     }
     if (gt_exists) {
@@ -1299,8 +1315,8 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vicp->vibc.qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vicp->vibc.qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vicp->vibc.qual_line_maxs;
-  const uint32_t qual_lad_slot = vicp->vibc.qual_lad_slot;
-  const int32_t qual_lad_hap_min = vicp->vibc.qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vicp->vibc.qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vicp->vibc.qual_depth);
   const uint32_t qual_field_ct = vicp->vibc.qual_field_ct;
 
   Halfword* phasepresent_alias = R_CAST(Halfword*, phasepresent);
@@ -1343,7 +1359,7 @@ VcfParseErr VcfConvertPhasedBiallelicDosageLine(const VcfImportContext* vicp, co
       }
       uintptr_t cur_geno = 3;
       const uint32_t qual_haploid = gt_exists && (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-      if (!(qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid))) {
+      if (!(qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid))) {
         // We now parse dosage first.  Only care about the hardcall if
         // (i) there's no dosage, or
         // (ii) there's no phased dosage, and it's a phased het.
@@ -1516,8 +1532,8 @@ uintptr_t VcfScanShortallelicLine(const VcfImportBaseContext* vibcp, const char*
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
   const char* phasescan_iter = format_end;
   uintptr_t retval = 0;
@@ -1532,7 +1548,7 @@ uintptr_t VcfScanShortallelicLine(const VcfImportBaseContext* vibcp, const char*
       break;
     }
     if (VcfIsHetShort(&(phasescan_iter[-1]), halfcall_mode)) {
-      if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(phasescan_iter[2])), qual_field_ct, qual_lad_slot, qual_lad_hap_min, 0))) {
+      if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(phasescan_iter[2])), qual_field_ct, qual_depth_slot, qual_depthp, 0))) {
         goto VcfScanShortallelicLine_phased_het_found;
       }
     }
@@ -1544,7 +1560,7 @@ uintptr_t VcfScanShortallelicLine(const VcfImportBaseContext* vibcp, const char*
     if ((phasescan_iter[2] != '|') || (!VcfIsHetShort(&(phasescan_iter[1]), halfcall_mode))) {
       continue;
     }
-    if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(phasescan_iter[4])), qual_field_ct, qual_lad_slot, qual_lad_hap_min, 0))) {
+    if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(phasescan_iter[4])), qual_field_ct, qual_depth_slot, qual_depthp, 0))) {
       goto VcfScanShortallelicLine_phased_het_found;
     }
   }
@@ -1565,8 +1581,8 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
 
   uint32_t inner_loop_last = kBitsPerWordD2 - 1;
@@ -1585,7 +1601,7 @@ VcfParseErr VcfConvertUnphasedBiallelicLine(const VcfImportBaseContext* vibcp, c
       }
       uintptr_t cur_geno;
       const uint32_t qual_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-      if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+      if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
         // skipping polyploid check for now
         cur_geno = 3;
       } else {
@@ -1669,8 +1685,8 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
   Halfword* patch_01_set_alias = R_CAST(Halfword*, patch_01_set);
   Halfword* patch_10_set_alias = R_CAST(Halfword*, patch_10_set);
@@ -1701,7 +1717,7 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
         }
         uintptr_t cur_geno;
         const uint32_t qual_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
           // skipping polyploid check for now
           cur_geno = 3;
         } else {
@@ -1850,7 +1866,7 @@ VcfParseErr VcfConvertUnphasedMultiallelicLine(const VcfImportBaseContext* vibcp
         }
         uintptr_t cur_geno;
         const uint32_t qual_haploid = VcfGtIsHaploidLong(linebuf_iter);
-        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
           // skipping polyploid check for now
           cur_geno = 3;
         } else {
@@ -2054,8 +2070,8 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
   Halfword* phasepresent_alias = R_CAST(Halfword*, phasepresent);
   Halfword* phaseinfo_alias = R_CAST(Halfword*, phaseinfo);
@@ -2082,7 +2098,7 @@ VcfParseErr VcfConvertPhasedBiallelicLine(const VcfImportBaseContext* vibcp, con
       }
       uintptr_t cur_geno;
       const uint32_t qual_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-      if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+      if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
         // skipping polyploid check for now
         cur_geno = 3;
       } else {
@@ -2190,8 +2206,8 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
   Halfword* patch_01_set_alias = R_CAST(Halfword*, patch_01_set);
   Halfword* patch_10_set_alias = R_CAST(Halfword*, patch_10_set);
@@ -2229,7 +2245,7 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
         }
         uintptr_t cur_geno;
         const uint32_t qual_haploid = (linebuf_iter[1] != '/') && (linebuf_iter[1] != '|');
-        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
           // skipping polyploid check for now
           cur_geno = 3;
         } else {
@@ -2396,7 +2412,7 @@ VcfParseErr VcfConvertPhasedMultiallelicLine(const VcfImportBaseContext* vibcp, 
         }
         uintptr_t cur_geno;
         const uint32_t qual_haploid = VcfGtIsHaploidLong(linebuf_iter);
-        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_lad_slot, qual_lad_hap_min, qual_haploid)) {
+        if (qual_field_ct && VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, linebuf_iter, cur_gtext_end, qual_field_ct, qual_depth_slot, qual_depthp, qual_haploid)) {
           // skipping polyploid check for now
           cur_geno = 3;
         } else {
@@ -2619,8 +2635,8 @@ uintptr_t VcfScanLongallelicLine(const VcfImportBaseContext* vibcp, const char* 
   STD_ARRAY_KREF(uint32_t, 2) qual_field_skips = vibcp->qual_field_skips;
   STD_ARRAY_KREF(int32_t, 2) qual_line_mins = vibcp->qual_line_mins;
   STD_ARRAY_KREF(int32_t, 2) qual_line_maxs = vibcp->qual_line_maxs;
-  const uint32_t qual_lad_slot = vibcp->qual_lad_slot;
-  const int32_t qual_lad_hap_min = vibcp->qual_lad_hap_min;
+  const uint32_t qual_depth_slot = vibcp->qual_depth_slot;
+  const VcfDepthParams* qual_depthp = &(vibcp->qual_depth);
   const uint32_t qual_field_ct = vibcp->qual_field_ct;
   const char* phasescan_iter = format_end;
   uintptr_t retval = 0;
@@ -2645,7 +2661,7 @@ uintptr_t VcfScanLongallelicLine(const VcfImportBaseContext* vibcp, const char* 
       break;
     }
     if (VcfIsHetLong(&(phasescan_iter[1]), &(next_vbar[1]), halfcall_mode)) {
-      if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(next_vbar[2])), qual_field_ct, qual_lad_slot, qual_lad_hap_min, 0))) {
+      if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(next_vbar[2])), qual_field_ct, qual_depth_slot, qual_depthp, 0))) {
         goto VcfScanLongallelicLine_phased_het_found;
       }
     }
@@ -2661,7 +2677,7 @@ uintptr_t VcfScanLongallelicLine(const VcfImportBaseContext* vibcp, const char* 
     if ((*next_vbar != '|') || (!VcfIsHetLong(&(phasescan_iter[1]), &(next_vbar[1]), halfcall_mode))) {
       continue;
     }
-    if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(next_vbar[2])), qual_field_ct, qual_lad_slot, qual_lad_hap_min, 0))) {
+    if ((!qual_field_ct) || (!VcfCheckQuals(qual_field_skips, qual_line_mins, qual_line_maxs, phasescan_iter, FirstPrespace(&(next_vbar[2])), qual_field_ct, qual_depth_slot, qual_depthp, 0))) {
       goto VcfScanLongallelicLine_phased_het_found;
     }
   }
@@ -2684,7 +2700,7 @@ typedef struct VcfGenoToPgenCtxStruct {
   uint32_t dosage_is_gp;
   STD_ARRAY_DECL(int32_t, 2, qual_mins);
   STD_ARRAY_DECL(int32_t, 2, qual_maxs);
-  uint32_t dp_is_lad;
+  VcfDepthParams qual_depth;
 
   unsigned char** thread_wkspaces;
 
@@ -2710,6 +2726,7 @@ THREAD_FUNC_DECL VcfGenoToPgenThread(void* raw_arg) {
   vic.vibc.sample_ct = sample_ct;
   vic.vibc.halfcall_mode = ctx->halfcall_mode;
   vic.vibc.error_on_polyploid = ctx->error_on_polyploid;
+  vic.vibc.qual_depth = ctx->qual_depth;
   vic.dosage_is_gp = ctx->dosage_is_gp;
   vic.dosage_erase_halfdist = ctx->dosage_erase_halfdist;
   vic.import_dosage_certainty = ctx->import_dosage_certainty;
@@ -2770,7 +2787,7 @@ THREAD_FUNC_DECL VcfGenoToPgenThread(void* raw_arg) {
         ++genotext_start;
         uint32_t qual_field_ct = grp->metadata.read_vcf.qual_exists;
         if (qual_field_ct) {
-          qual_field_ct = VcfQualScanInit2(grp->metadata.read_vcf.qual_field_idxs, qual_mins, qual_maxs, vic.vibc.qual_field_skips, vic.vibc.qual_line_mins, vic.vibc.qual_line_maxs, ctx->dp_is_lad, &(vic.vibc.qual_lad_slot), &(vic.vibc.qual_lad_hap_min));
+          qual_field_ct = VcfQualScanInit2(grp->metadata.read_vcf.qual_field_idxs, qual_mins, qual_maxs, vic.vibc.qual_field_skips, vic.vibc.qual_line_mins, vic.vibc.qual_line_maxs, &(vic.vibc.qual_depth_slot));
         }
         vic.vibc.gt_exists = grp->metadata.read_vcf.gt_exists;
         vic.vibc.qual_field_ct = qual_field_ct;
@@ -2860,7 +2877,12 @@ static const char kGpText[] = "GP";
 // pgen_generated and psam_generated assumed to be initialized to 1.
 static_assert(!kVcfHalfCallReference, "VcfToPgen() assumes kVcfHalfCallReference == 0.");
 static_assert(kVcfHalfCallHaploid == 1, "VcfToPgen() assumes kVcfHalfCallHaploid == 1.");
-PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const char* const_fid, const char* dosage_import_field, const char* missing_varid, MiscFlags misc_flags, ImportFlags import_flags, LoadFilterLogFlags load_filter_log_import_flags, uint32_t no_samples_ok, uint32_t is_update_or_impute_sex, uint32_t is_splitpar, uint32_t is_sortvars, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, double import_dosage_certainty, char id_delim, char idspace_to, int32_t vcf_min_gq, int32_t vcf_min_dp, int32_t vcf_max_dp, uint32_t vcf_dp_is_lad, VcfHalfCall halfcall_mode, FamCol fam_cols, uint32_t import_max_allele_ct, ImportOverlongVarIdsMode overlong_varids_mode, uint32_t max_thread_ct, char* outname, char* outname_end, ChrInfo* cip, uint32_t* pgen_generated_ptr, uint32_t* psam_generated_ptr) {
+PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const char* const_fid, const char* dosage_import_field, const char* missing_varid, MiscFlags misc_flags, ImportFlags import_flags, LoadFilterLogFlags load_filter_log_import_flags, uint32_t no_samples_ok, uint32_t is_update_or_impute_sex, uint32_t is_splitpar, uint32_t is_sortvars, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, double import_dosage_certainty, char id_delim, char idspace_to, const VcfImportQualInfo* qual_infop, VcfHalfCall halfcall_mode, FamCol fam_cols, uint32_t import_max_allele_ct, ImportOverlongVarIdsMode overlong_varids_mode, uint32_t max_thread_ct, char* outname, char* outname_end, ChrInfo* cip, uint32_t* pgen_generated_ptr, uint32_t* psam_generated_ptr) {
+  int32_t vcf_min_gq = qual_infop->min_gq;
+  const int32_t vcf_min_dp = qual_infop->min_dp;
+  const int32_t vcf_max_dp = qual_infop->max_dp;
+  const uint32_t vcf_dp_is_lad = qual_infop->dp_is_lad;
+  uint32_t vcf_depth_active = VcfDepthFilterActive(qual_infop);
   // Performs a 2-pass load.  Probably staying that way after sequential writer
   // is implemented since header lines are a pain.
   //
@@ -2940,8 +2962,12 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
     ctx.qual_mins[1] = vcf_min_dp;
     ctx.qual_maxs[0] = 0x7fffffff;
     ctx.qual_maxs[1] = vcf_max_dp;
-    ctx.dp_is_lad = vcf_dp_is_lad;
+    ctx.qual_depth.is_lad = vcf_dp_is_lad;
+    ctx.qual_depth.lad_missing_pass = qual_infop->lad_missing_pass;
+    ctx.qual_depth.hap_min = qual_infop->min_dp_haploid;
+    ctx.qual_depth.hap_max = qual_infop->max_dp_haploid;
     VcfImportContext vic;
+    vic.vibc.qual_depth = ctx.qual_depth;
     // sample_ct set later
     if (halfcall_mode == kVcfHalfCallDefault) {
       halfcall_mode = kVcfHalfCallError;
@@ -3071,7 +3097,7 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
             goto VcfToPgen_ret_MALFORMED_INPUT_WW;
           }
           format_gq_relevant = 1;
-        } else if (((vcf_min_dp != -1) || (vcf_max_dp != 0x7fffffff)) && (vcf_dp_is_lad? strequal_k(idval, "LAD", id_slen) : strequal_k(idval, "DP", id_slen))) {
+        } else if (vcf_depth_active && (vcf_dp_is_lad? strequal_k(idval, "LAD", id_slen) : strequal_k(idval, "DP", id_slen))) {
           if (unlikely(format_dp_relevant)) {
             logerrprintf("Error: Duplicate FORMAT/%s header line in --vcf file.\n", vcf_dp_is_lad? "LAD" : "DP");
             goto VcfToPgen_ret_MALFORMED_INPUT;
@@ -3145,10 +3171,9 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
       logerrputs("Warning: No FORMAT/GQ key found in --vcf file header.  --vcf-min-gq ignored.\n(If this header line is actually present, but with extra spaces or unusual\nfield ordering, standardize the header with e.g. bcftools.)\n");
       vcf_min_gq = -1;
     }
-    if ((!format_dp_relevant) && ((vcf_max_dp != 0x7fffffff) || (vcf_min_dp != -1))) {
+    if ((!format_dp_relevant) && vcf_depth_active) {
       logerrprintf("Warning: No FORMAT/%s key found in --vcf file header.  --vcf-{max,min}-%s\nignored.\n(If this header line is actually present, but with extra spaces or unusual\nfield ordering, standardize the header with e.g. bcftools.)\n", vcf_dp_is_lad? "LAD" : "DP", vcf_dp_is_lad? "lad" : "dp");
-      vcf_max_dp = 0x7fffffff;
-      vcf_min_dp = -1;
+      vcf_depth_active = 0;
     }
     const uint32_t format_gq_or_dp_relevant = format_gq_relevant || format_dp_relevant;
     if (format_hds_search) {
@@ -3422,11 +3447,11 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
         }
         if (format_gq_or_dp_relevant) {
           STD_ARRAY_DECL(uint32_t, 2, qual_field_idxs);
-          uint32_t qual_field_ct = VcfQualScanInit1(linebuf_iter, format_end, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_dp_is_lad, qual_field_idxs);
+          uint32_t qual_field_ct = VcfQualScanInit1(linebuf_iter, format_end, vcf_min_gq, vcf_depth_active, vcf_dp_is_lad, qual_field_idxs);
           // bugfix (5 Jun 2018): must initialize qual_field_ct to zero
           vic.vibc.qual_field_ct = 0;
           if (qual_field_ct) {
-            vic.vibc.qual_field_ct = VcfQualScanInit2(qual_field_idxs, ctx.qual_mins, ctx.qual_maxs, vic.vibc.qual_field_skips, vic.vibc.qual_line_mins, vic.vibc.qual_line_maxs, vcf_dp_is_lad, &(vic.vibc.qual_lad_slot), &(vic.vibc.qual_lad_hap_min));
+            vic.vibc.qual_field_ct = VcfQualScanInit2(qual_field_idxs, ctx.qual_mins, ctx.qual_maxs, vic.vibc.qual_field_skips, vic.vibc.qual_line_mins, vic.vibc.qual_line_maxs, &(vic.vibc.qual_depth_slot));
           }
         }
 
@@ -3554,7 +3579,7 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
     uint32_t decompress_thread_ct = 1;
     uint32_t calc_thread_ct;
     {
-      if ((vcf_min_gq != -1) || (vcf_min_dp != -1) || (phase_or_dosage_found && (format_dosage_relevant || format_hds_search))) {
+      if ((vcf_min_gq != -1) || vcf_depth_active || (phase_or_dosage_found && (format_dosage_relevant || format_hds_search))) {
         // "are lines expensive to parse?"  will add a multiallelic condition
         // to the disjunction soon
         // this is based on a bunch of DS-force measurements
@@ -4132,7 +4157,7 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
           } else {
             linebuf_iter = AdvToDelim(format_start, '\t');
             if (format_gq_or_dp_relevant) {
-              vic.vibc.qual_field_ct = VcfQualScanInit1(format_start, linebuf_iter, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_dp_is_lad, vic.vibc.qual_field_skips);
+              vic.vibc.qual_field_ct = VcfQualScanInit1(format_start, linebuf_iter, vcf_min_gq, vcf_depth_active, vcf_dp_is_lad, vic.vibc.qual_field_skips);
             }
             if ((!phase_or_dosage_found) && (!format_dosage_relevant) && (!format_hds_search)) {
               gparse_flags = kfGparse0;
@@ -4497,7 +4522,9 @@ typedef struct BcfImportBaseContextStruct {
   STD_ARRAY_DECL(int32_t, 2, qual_mins);
   STD_ARRAY_DECL(int32_t, 2, qual_maxs);
   uint32_t dp_is_lad;
+  uint32_t lad_missing_pass;
   int32_t lad_hap_min;
+  int32_t lad_hap_max;
 #ifdef USE_AVX2
   unsigned char biallelic_gt_lookup[32];
 #else
@@ -4979,8 +5006,10 @@ BcfParseErr BcfParseGqDpAligned(const unsigned char* qual_type_start, uint32_t s
 
 // Sums each sample's FORMAT/LAD vector (missing/end-of-vector entries count
 // as 0) and ORs 0b11 into genovec where the sum is out of range.  Haploid
-// calls (single GT allele) use lad_hap_min.  gt_main may be nullptr.
-BcfParseErr BcfParseLadMain(const unsigned char* lad_main, uint32_t lad_value_type, uint32_t lad_value_ct, const unsigned char* gt_main, uint32_t gt_value_type, uint32_t gt_value_ct, uint32_t sample_ct, int32_t lad_min, int32_t lad_hap_min, int32_t lad_max, uintptr_t* genovec) {
+// calls (single GT allele) use lad_hap_min/lad_hap_max.  With
+// lad_missing_pass, a sample whose LAD entries are all missing is not
+// filtered.  gt_main may be nullptr.
+BcfParseErr BcfParseLadMain(const unsigned char* lad_main, uint32_t lad_value_type, uint32_t lad_value_ct, const unsigned char* gt_main, uint32_t gt_value_type, uint32_t gt_value_ct, uint32_t sample_ct, int32_t lad_min, int32_t lad_hap_min, int32_t lad_max, int32_t lad_hap_max, uint32_t lad_missing_pass, uintptr_t* genovec) {
   if (unlikely((!lad_value_type) || (lad_value_type > 3))) {
     return (lad_value_type == 5)? kBcfParseFloatDp : kBcfParseMalformedGeneric;
   }
@@ -4994,6 +5023,7 @@ BcfParseErr BcfParseLadMain(const unsigned char* lad_main, uint32_t lad_value_ty
   for (uint32_t sample_idx = 0; sample_idx != sample_ct; ++sample_idx) {
     const unsigned char* lad_iter = &(lad_main[sample_idx * lad_sample_blen]);
     int64_t sum = 0;
+    uint32_t nonmissing = 0;
     for (uint32_t elem_idx = 0; elem_idx != lad_value_ct; ++elem_idx) {
       int32_t cur_val;
       if (lad_value_type == 1) {
@@ -5005,9 +5035,14 @@ BcfParseErr BcfParseLadMain(const unsigned char* lad_main, uint32_t lad_value_ty
       } else {
         memcpy(&cur_val, &(lad_iter[elem_idx * 4]), 4);
       }
-      if (cur_val > 0) {
+      // missing and end-of-vector values are negative
+      if (cur_val >= 0) {
+        nonmissing = 1;
         sum += cur_val;
       }
+    }
+    if ((!nonmissing) && lad_missing_pass) {
+      continue;
     }
     if (sum > 0x7fffffff) {
       sum = 0x7fffffff;
@@ -5028,14 +5063,15 @@ BcfParseErr BcfParseLadMain(const unsigned char* lad_main, uint32_t lad_value_ty
       }
     }
     const int64_t cur_min = is_haploid? lad_hap_min : lad_min;
-    if ((sum < cur_min) || (sum > lad_max)) {
+    const int64_t cur_max = is_haploid? lad_hap_max : lad_max;
+    if ((sum < cur_min) || (sum > cur_max)) {
       genovec[sample_idx / kBitsPerWordD2] |= (3 * k1LU) << (2 * (sample_idx % kBitsPerWordD2));
     }
   }
   return kBcfParseOk;
 }
 
-BcfParseErr BcfParseLad(const unsigned char* lad_type_start, const unsigned char* gt_type_start, uint32_t aligned, uint32_t sample_ct, int32_t lad_min, int32_t lad_hap_min, int32_t lad_max, uintptr_t* genovec) {
+BcfParseErr BcfParseLad(const unsigned char* lad_type_start, const unsigned char* gt_type_start, uint32_t aligned, uint32_t sample_ct, int32_t lad_min, int32_t lad_hap_min, int32_t lad_max, int32_t lad_hap_max, uint32_t lad_missing_pass, uintptr_t* genovec) {
   const unsigned char* lad_iter = lad_type_start;
   uint32_t lad_value_type;
   uint32_t lad_value_ct;
@@ -5053,7 +5089,7 @@ BcfParseErr BcfParseLad(const unsigned char* lad_type_start, const unsigned char
       gt_iter = nullptr;
     }
   }
-  return BcfParseLadMain(lad_iter, lad_value_type, lad_value_ct, gt_iter, gt_value_type, gt_value_ct, sample_ct, lad_min, lad_hap_min, lad_max, genovec);
+  return BcfParseLadMain(lad_iter, lad_value_type, lad_value_ct, gt_iter, gt_value_type, gt_value_ct, sample_ct, lad_min, lad_hap_min, lad_max, lad_hap_max, lad_missing_pass, genovec);
 }
 
 static_assert(kPglMaxAlleleCt == 255, "BcfScanGt() needs to be updated.");
@@ -5358,7 +5394,7 @@ BcfParseErr BcfScanGt(const BcfImportContext* bicp, const unsigned char* gt_star
     if (!qual_starts[qual_idx]) {
       continue;
     }
-    BcfParseErr bcf_parse_err = ((qual_idx == 1) && bicp->bibc.dp_is_lad)? BcfParseLad(qual_starts[1], gt_start, 0, sample_ct, bicp->bibc.qual_mins[1], bicp->bibc.lad_hap_min, bicp->bibc.qual_maxs[1], invfound_nypbuf) : BcfParseGqDpUnaligned(qual_starts[qual_idx], sample_ct, bicp->bibc.qual_mins[qual_idx], bicp->bibc.qual_maxs[qual_idx], invfound_nypbuf);
+    BcfParseErr bcf_parse_err = ((qual_idx == 1) && bicp->bibc.dp_is_lad)? BcfParseLad(qual_starts[1], gt_start, 0, sample_ct, bicp->bibc.qual_mins[1], bicp->bibc.lad_hap_min, bicp->bibc.qual_maxs[1], bicp->bibc.lad_hap_max, bicp->bibc.lad_missing_pass, invfound_nypbuf) : BcfParseGqDpUnaligned(qual_starts[qual_idx], sample_ct, bicp->bibc.qual_mins[qual_idx], bicp->bibc.qual_maxs[qual_idx], invfound_nypbuf);
     if (bcf_parse_err != kBcfParseOk) {
       return bcf_parse_err;
     }
@@ -5626,7 +5662,7 @@ BcfParseErr BcfScanBiallelicHds(const BcfImportContext* bicp, const unsigned cha
     if (!qual_starts[qual_idx]) {
       continue;
     }
-    BcfParseErr bcf_parse_err = ((qual_idx == 1) && bicp->bibc.dp_is_lad)? BcfParseLad(qual_starts[1], gt_start, 0, sample_ct, bicp->bibc.qual_mins[1], bicp->bibc.lad_hap_min, bicp->bibc.qual_maxs[1], invfound_nypbuf) : BcfParseGqDpUnaligned(qual_starts[qual_idx], sample_ct, bicp->bibc.qual_mins[qual_idx], bicp->bibc.qual_maxs[qual_idx], invfound_nypbuf);
+    BcfParseErr bcf_parse_err = ((qual_idx == 1) && bicp->bibc.dp_is_lad)? BcfParseLad(qual_starts[1], gt_start, 0, sample_ct, bicp->bibc.qual_mins[1], bicp->bibc.lad_hap_min, bicp->bibc.qual_maxs[1], bicp->bibc.lad_hap_max, bicp->bibc.lad_missing_pass, invfound_nypbuf) : BcfParseGqDpUnaligned(qual_starts[qual_idx], sample_ct, bicp->bibc.qual_mins[qual_idx], bicp->bibc.qual_maxs[qual_idx], invfound_nypbuf);
     if (bcf_parse_err != kBcfParseOk) {
       return bcf_parse_err;
     }
@@ -5782,7 +5818,7 @@ BcfParseErr BcfApplyGqDpFilters(const BcfImportBaseContext* bibcp, const GparseR
       BcfParseErr bcf_parse_err;
       if ((qual_idx == 1) && bibcp->dp_is_lad) {
         const unsigned char* gt_type_start = (metap->gt_vec_offset == UINT32_MAX)? nullptr : &(record_start[metap->gt_vec_offset * S_CAST(uintptr_t, kBytesPerVec)]);
-        bcf_parse_err = BcfParseLad(qual_start, gt_type_start, 1, sample_ct, bibcp->qual_mins[1], bibcp->lad_hap_min, bibcp->qual_maxs[1], genovec);
+        bcf_parse_err = BcfParseLad(qual_start, gt_type_start, 1, sample_ct, bibcp->qual_mins[1], bibcp->lad_hap_min, bibcp->qual_maxs[1], bibcp->lad_hap_max, bibcp->lad_missing_pass, genovec);
       } else {
         bcf_parse_err = BcfParseGqDpAligned(qual_start, sample_ct, bibcp->qual_mins[qual_idx], bibcp->qual_maxs[qual_idx], genovec);
       }
@@ -7590,7 +7626,12 @@ THREAD_FUNC_DECL BcfGenoToPgenThread(void* raw_arg) {
 }
 
 // pgen_generated and psam_generated assumed to be initialized to 1.
-PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const char* const_fid, const char* dosage_import_field, const char* missing_varid, MiscFlags misc_flags, ImportFlags import_flags, LoadFilterLogFlags load_filter_log_import_flags, uint32_t no_samples_ok, uint32_t is_update_or_impute_sex, uint32_t is_splitpar, uint32_t is_sortvars, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, double import_dosage_certainty, char id_delim, char idspace_to, int32_t vcf_min_gq, int32_t vcf_min_dp, int32_t vcf_max_dp, uint32_t vcf_dp_is_lad, VcfHalfCall halfcall_mode, FamCol fam_cols, uint32_t import_max_allele_ct, ImportOverlongVarIdsMode overlong_varids_mode, uint32_t max_thread_ct, char* outname, char* outname_end, ChrInfo* cip, uint32_t* pgen_generated_ptr, uint32_t* psam_generated_ptr) {
+PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const char* const_fid, const char* dosage_import_field, const char* missing_varid, MiscFlags misc_flags, ImportFlags import_flags, LoadFilterLogFlags load_filter_log_import_flags, uint32_t no_samples_ok, uint32_t is_update_or_impute_sex, uint32_t is_splitpar, uint32_t is_sortvars, uint32_t hard_call_thresh, uint32_t dosage_erase_thresh, double import_dosage_certainty, char id_delim, char idspace_to, const VcfImportQualInfo* qual_infop, VcfHalfCall halfcall_mode, FamCol fam_cols, uint32_t import_max_allele_ct, ImportOverlongVarIdsMode overlong_varids_mode, uint32_t max_thread_ct, char* outname, char* outname_end, ChrInfo* cip, uint32_t* pgen_generated_ptr, uint32_t* psam_generated_ptr) {
+  const int32_t vcf_min_gq = qual_infop->min_gq;
+  const int32_t vcf_min_dp = qual_infop->min_dp;
+  const int32_t vcf_max_dp = qual_infop->max_dp;
+  const uint32_t vcf_dp_is_lad = qual_infop->dp_is_lad;
+  const uint32_t vcf_depth_active = VcfDepthFilterActive(qual_infop);
   // Yes, lots of this is copied-and-pasted from VcfToPgen(), but there are
   // enough differences that I don't think trying to handle them with the same
   // function is wise.
@@ -7745,7 +7786,9 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
     ctx.bic.bibc.qual_maxs[0] = 0x7fffffff;
     ctx.bic.bibc.qual_maxs[1] = vcf_max_dp;
     ctx.bic.bibc.dp_is_lad = vcf_dp_is_lad;
-    ctx.bic.bibc.lad_hap_min = (ctx.bic.bibc.qual_mins[1] + 1) / 2;
+    ctx.bic.bibc.lad_missing_pass = qual_infop->lad_missing_pass;
+    ctx.bic.bibc.lad_hap_min = (qual_infop->min_dp_haploid == -1)? 0 : qual_infop->min_dp_haploid;
+    ctx.bic.bibc.lad_hap_max = qual_infop->max_dp_haploid;
     // sample_ct set later
     if (halfcall_mode == kVcfHalfCallDefault) {
       halfcall_mode = kVcfHalfCallError;
@@ -8173,7 +8216,7 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
             goto BcfToPgen_ret_MALFORMED_INPUT_WW;
           }
           gq_sidx = cur_header_idx;
-        } else if (((vcf_min_dp != -1) || (vcf_max_dp != 0x7fffffff)) && (vcf_dp_is_lad? strequal_k(id_ptr, "LAD", id_slen) : strequal_k(id_ptr, "DP", id_slen))) {
+        } else if (vcf_depth_active && (vcf_dp_is_lad? strequal_k(id_ptr, "LAD", id_slen) : strequal_k(id_ptr, "DP", id_slen))) {
           if (unlikely(dp_sidx)) {
             logerrprintf("Error: Duplicate FORMAT/%s header line in BCF text header block.\n", vcf_dp_is_lad? "LAD" : "DP");
             goto BcfToPgen_ret_MALFORMED_INPUT;
@@ -8212,7 +8255,7 @@ PglErr BcfToPgen(const char* bcfname, const char* preexisting_psamname, const ch
     if ((!gq_sidx) && (vcf_min_gq != -1)) {
       logerrputs("Warning: No FORMAT/GQ key found in BCF text header block.  --vcf-min-gq\nignored.\n(If this header line is actually present, but with extra spaces or unusual\nfield ordering, standardize the header with e.g. bcftools.)\n");
     }
-    if ((!dp_sidx) && ((vcf_max_dp != 0x7fffffff) || (vcf_min_dp != -1))) {
+    if ((!dp_sidx) && vcf_depth_active) {
       logerrprintf("Warning: No FORMAT/%s key found in BCF text header block.  --vcf-{max,min}-%s\nignored.\n(If this header line is actually present, but with extra spaces or unusual\nfield ordering, standardize the header with e.g. bcftools.)\n", vcf_dp_is_lad? "LAD" : "DP", vcf_dp_is_lad? "lad" : "dp");
     }
     if (format_hds_search) {

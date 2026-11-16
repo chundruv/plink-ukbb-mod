@@ -4353,6 +4353,61 @@ static void ReportInvalidFlag(const char* cur_arg) {
   logpreprintfww("Error: Unrecognized flag ('%s'). (This is a PLINK 1.x flag; %s.)\n", cur_arg, hint);
 }
 
+// Parses a --vcf-{min,max}-{dp,lad} argument list: a single bare nonnegative
+// integer, or up to one each of 'diploid='<int> and 'haploid='<int> (a
+// ploidy left unspecified is not filtered), plus 'missing-pass' when
+// missing_pass_ptr is non-null.  A bare value applies to haploid calls too,
+// except that a bare --vcf-min-lad value is halved (rounding up) for them.
+// Populates g_logbuf and returns 1 on error.
+BoolErr ParseVcfDepthBounds(const char* const* params, uint32_t param_ct, const char* flagname_p, int32_t no_filter_val, uint32_t halve_bare_haploid, int32_t* diploid_valp, int32_t* haploid_valp, uint32_t* missing_pass_ptr) {
+  int32_t diploid_val = no_filter_val;
+  int32_t haploid_val = no_filter_val;
+  uint32_t bare_ct = 0;
+  uint32_t keyed_seen = 0;  // bit 0 = diploid=, bit 1 = haploid=
+  for (uint32_t param_idx = 0; param_idx != param_ct; ++param_idx) {
+    const char* cur_modif = params[param_idx];
+    const uint32_t cur_modif_slen = strlen(cur_modif);
+    if (missing_pass_ptr && strequal_k(cur_modif, "missing-pass", cur_modif_slen)) {
+      *missing_pass_ptr = 1;
+      continue;
+    }
+    const char* valstr = cur_modif;
+    int32_t* dstp = nullptr;
+    if (StrStartsWith(cur_modif, "diploid=", cur_modif_slen)) {
+      valstr = &(cur_modif[strlen("diploid=")]);
+      dstp = &diploid_val;
+    } else if (StrStartsWith(cur_modif, "haploid=", cur_modif_slen)) {
+      valstr = &(cur_modif[strlen("haploid=")]);
+      dstp = &haploid_val;
+    }
+    uint32_t uii;
+    if (unlikely(ScanUintDefcapx(valstr, &uii))) {
+      snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s argument '%s'.\n", flagname_p, cur_modif);
+      return 1;
+    }
+    if (dstp) {
+      const uint32_t is_haploid = (dstp == &haploid_val);
+      if (unlikely(keyed_seen & (1 + is_haploid))) {
+        snprintf(g_logbuf, kLogbufSize, "Error: Duplicate --%s '%.8s' modifier.\n", flagname_p, cur_modif);
+        return 1;
+      }
+      keyed_seen |= 1 + is_haploid;
+      *dstp = uii;
+    } else {
+      diploid_val = uii;
+      haploid_val = (halve_bare_haploid && uii)? ((uii + 1) / 2) : uii;
+      ++bare_ct;
+    }
+  }
+  if (unlikely(((bare_ct != 0) + (keyed_seen != 0) != 1) || (bare_ct > 1))) {
+    snprintf(g_logbuf, kLogbufSize, "Error: --%s requires either a single value, or 'diploid='/'haploid=' modifier(s).\n", flagname_p);
+    return 1;
+  }
+  *diploid_valp = diploid_val;
+  *haploid_valp = haploid_val;
+  return 0;
+}
+
 #ifdef __cplusplus
 }  // namespace plink2
 #endif
@@ -4947,6 +5002,9 @@ int main(int argc, char** argv) {
     int32_t vcf_min_gq = -1;
     int32_t vcf_min_dp = -1;
     int32_t vcf_max_dp = 0x7fffffff;
+    int32_t vcf_min_dp_haploid = -1;
+    int32_t vcf_max_dp_haploid = 0x7fffffff;
+    uint32_t vcf_lad_missing_pass = 0;
     uint32_t vcf_depth_flags = 0;  // 1 = dp, 2 = lad
     uintptr_t malloc_size_mib = 0;
     LoadParams load_params = kfLoadParams0;
@@ -15152,9 +15210,9 @@ int main(int argc, char** argv) {
         } else if (unlikely(strequal_k_unsafe(flagname_p2, "cf-min-gp"))) {
           logerrputs("Error: --vcf-min-gp is no longer supported.  Use --import-dosage-certainty\ninstead.\n");
           goto main_ret_INVALID_CMDLINE_A;
-        } else if (strequal_k_unsafe(flagname_p2, "cf-min-gq") || strequal_k_unsafe(flagname_p2, "cf-min-dp") || strequal_k_unsafe(flagname_p2, "cf-min-lad")) {
+        } else if (strequal_k_unsafe(flagname_p2, "cf-min-gq")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
-            logerrprintf("Error: --%s must be used with --vcf/--bcf.\n", flagname_p);
+            logerrputs("Error: --vcf-min-gq must be used with --vcf/--bcf.\n");
             goto main_ret_INVALID_CMDLINE;
           }
           if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
@@ -15163,43 +15221,38 @@ int main(int argc, char** argv) {
           const char* cur_modif = argvk[arg_idx + 1];
           uint32_t uii;
           if (unlikely(ScanUintDefcapx(cur_modif, &uii))) {
-            snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s argument '%s'.\n", flagname_p, cur_modif);
+            snprintf(g_logbuf, kLogbufSize, "Error: Invalid --vcf-min-gq argument '%s'.\n", cur_modif);
             goto main_ret_INVALID_CMDLINE_WWA;
           }
-          if (flagname_p2[7] == 'g') {
-            vcf_min_gq = uii;
-          } else {
-            vcf_depth_flags |= (flagname_p2[7] == 'l')? 2 : 1;
-            if (unlikely(vcf_depth_flags == 3)) {
-              logerrputs("Error: --vcf-{min,max}-lad cannot be used with --vcf-{min,max}-dp.\n");
-              goto main_ret_INVALID_CMDLINE;
-            }
-            vcf_min_dp = uii;
-            if (vcf_max_dp < vcf_min_dp) {
-              logerrprintf("Error: --%s value cannot be larger than --vcf-max-%s value.\n", flagname_p, &(flagname_p[8]));
-              goto main_ret_INVALID_CMDLINE;
-            }
-          }
-        } else if (strequal_k_unsafe(flagname_p2, "cf-max-dp") || strequal_k_unsafe(flagname_p2, "cf-max-lad")) {
+          vcf_min_gq = uii;
+        } else if (strequal_k_unsafe(flagname_p2, "cf-min-dp") || strequal_k_unsafe(flagname_p2, "cf-min-lad") || strequal_k_unsafe(flagname_p2, "cf-max-dp") || strequal_k_unsafe(flagname_p2, "cf-max-lad")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
             logerrprintf("Error: --%s must be used with --vcf/--bcf.\n", flagname_p);
             goto main_ret_INVALID_CMDLINE;
           }
-          vcf_depth_flags |= (flagname_p2[7] == 'l')? 2 : 1;
+          const uint32_t is_lad = (flagname_p2[7] == 'l');
+          const uint32_t is_min = (flagname_p2[4] == 'i');
+          vcf_depth_flags |= is_lad? 2 : 1;
           if (unlikely(vcf_depth_flags == 3)) {
             logerrputs("Error: --vcf-{min,max}-lad cannot be used with --vcf-{min,max}-dp.\n");
             goto main_ret_INVALID_CMDLINE;
           }
-          if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 1))) {
+          if (unlikely(EnforceParamCtRange(argvk[arg_idx], param_ct, 1, 3))) {
             goto main_ret_INVALID_CMDLINE_2A;
           }
-          const char* cur_modif = argvk[arg_idx + 1];
-          uint32_t uii;
-          if (unlikely(ScanUintDefcapx(cur_modif, &uii))) {
-            snprintf(g_logbuf, kLogbufSize, "Error: Invalid --%s argument '%s'.\n", flagname_p, cur_modif);
-            goto main_ret_INVALID_CMDLINE_WWA;
+          if (is_min) {
+            if (unlikely(ParseVcfDepthBounds(&(argvk[arg_idx + 1]), param_ct, flagname_p, -1, is_lad, &vcf_min_dp, &vcf_min_dp_haploid, is_lad? (&vcf_lad_missing_pass) : nullptr))) {
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
+          } else {
+            if (unlikely(ParseVcfDepthBounds(&(argvk[arg_idx + 1]), param_ct, flagname_p, 0x7fffffff, 0, &vcf_max_dp, &vcf_max_dp_haploid, nullptr))) {
+              goto main_ret_INVALID_CMDLINE_WWA;
+            }
           }
-          vcf_max_dp = uii;
+          if (unlikely((vcf_max_dp < vcf_min_dp) || (vcf_max_dp_haploid < vcf_min_dp_haploid))) {
+            logerrprintf("Error: --vcf-min-%s value cannot be larger than the corresponding\n--vcf-max-%s value.\n", is_lad? "lad" : "dp", is_lad? "lad" : "dp");
+            goto main_ret_INVALID_CMDLINE;
+          }
         } else if (strequal_k_unsafe(flagname_p2, "cf-half-call")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
             logerrputs("Error: --vcf-half-call must be used with --vcf/--bcf.\n");
@@ -16191,10 +16244,22 @@ int main(int argc, char** argv) {
           if (!(import_flags & kfImportKeepAutoconv)) {
             g_zst_level = 1;
           }
+          VcfImportQualInfo vcf_qual_info;
+          vcf_qual_info.min_gq = vcf_min_gq;
+          vcf_qual_info.min_dp = vcf_min_dp;
+          vcf_qual_info.max_dp = vcf_max_dp;
+          vcf_qual_info.min_dp_haploid = vcf_min_dp_haploid;
+          vcf_qual_info.max_dp_haploid = vcf_max_dp_haploid;
+          vcf_qual_info.dp_is_lad = vcf_depth_flags >> 1;
+          vcf_qual_info.lad_missing_pass = vcf_lad_missing_pass;
           if (is_vcf) {
-            reterr = VcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_depth_flags >> 1, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
+            reterr = VcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, &vcf_qual_info, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
           } else {
-            reterr = BcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, vcf_min_gq, vcf_min_dp, vcf_max_dp, vcf_depth_flags >> 1, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
+            if (unlikely((!vcf_qual_info.dp_is_lad) && ((vcf_min_dp_haploid != vcf_min_dp) || (vcf_max_dp_haploid != vcf_max_dp)))) {
+              logerrputs("Error: --vcf-min-dp/--vcf-max-dp 'diploid='/'haploid=' modifiers are not\nsupported with --bcf.\n");
+              goto main_ret_INVALID_CMDLINE;
+            }
+            reterr = BcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, &vcf_qual_info, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
           }
           g_zst_level = zst_level;
         } else {
