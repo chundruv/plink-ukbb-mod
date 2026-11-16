@@ -9020,7 +9020,10 @@ PglErr MakePgenRobust(const uintptr_t* sample_include, const uint32_t* new_sampl
                   genovec[widx] = Word11(genovec[widx]) * 3;
                 }
               }
-              const uint32_t split_stop = MINV(cur_batch_size + 1 - block_widx, cur_read_allele_ct);
+              // (cur_batch_size - block_widx) records are still writable in this batch, and
+              // the loop below starts at the current write_aidx, which is greater than 1
+              // when a split resumes after a write-block boundary.
+              const uint32_t split_stop = MINV(cur_batch_size - block_widx + write_aidx, cur_read_allele_ct);
               for (; write_aidx != split_stop; ++write_aidx, ++block_widx) {
                 // 3. synthesize raw
                 //   (save to loaded_vrtypes if necessary)

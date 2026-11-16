@@ -678,4 +678,9 @@ cd TEST_CLUMP_FIELDS
 cd ..
 echo "TEST_CLUMP_FIELDS passed."
 
+cd TEST_SPLIT_BLOCK_BOUNDARY
+./run_tests.sh $d $2 $3 > TEST_SPLIT_BLOCK_BOUNDARY.log
+cd ..
+echo "TEST_SPLIT_BLOCK_BOUNDARY passed."
+
 echo "All tests passed."
