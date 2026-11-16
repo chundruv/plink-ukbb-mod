@@ -655,6 +655,7 @@ typedef struct Plink2CmdlineStruct {
 
   char* pginame;
   char* var_filter_exceptions_flattened;
+  char* vcf_gt_filter_exceptions_flattened;
   char* varid_template_str;
   char* varid_multi_template_str;
   char* varid_multi_nonsnp_template_str;
@@ -4470,6 +4471,7 @@ int main(int argc, char** argv) {
   pc.load_filter_log_flags = kfLoadFilterLog0;
   pc.pginame = nullptr;
   pc.var_filter_exceptions_flattened = nullptr;
+  pc.vcf_gt_filter_exceptions_flattened = nullptr;
   pc.varid_template_str = nullptr;
   pc.varid_multi_template_str = nullptr;
   pc.varid_multi_nonsnp_template_str = nullptr;
@@ -5005,6 +5007,7 @@ int main(int argc, char** argv) {
     int32_t vcf_min_dp_haploid = -1;
     int32_t vcf_max_dp_haploid = 0x7fffffff;
     uint32_t vcf_lad_missing_pass = 0;
+    uint32_t vcf_gt_filter = 0;
     uint32_t vcf_depth_flags = 0;  // 1 = dp, 2 = lad
     uintptr_t malloc_size_mib = 0;
     LoadParams load_params = kfLoadParams0;
@@ -15253,6 +15256,18 @@ int main(int argc, char** argv) {
             logerrprintf("Error: --vcf-min-%s value cannot be larger than the corresponding\n--vcf-max-%s value.\n", is_lad? "lad" : "dp", is_lad? "lad" : "dp");
             goto main_ret_INVALID_CMDLINE;
           }
+        } else if (strequal_k_unsafe(flagname_p2, "cf-gt-filter")) {
+          if (unlikely(!(xload & kfXloadVcf))) {
+            logerrputs("Error: --vcf-gt-filter must be used with --vcf.\n");
+            goto main_ret_INVALID_CMDLINE;
+          }
+          if (param_ct) {
+            reterr = AllocAndFlatten(&(argvk[arg_idx + 1]), flagname_p, param_ct, 0x7fffffff, &pc.vcf_gt_filter_exceptions_flattened);
+            if (unlikely(reterr)) {
+              goto main_ret_1;
+            }
+          }
+          vcf_gt_filter = 1;
         } else if (strequal_k_unsafe(flagname_p2, "cf-half-call")) {
           if (unlikely(!(xload & (kfXloadVcf | kfXloadBcf)))) {
             logerrputs("Error: --vcf-half-call must be used with --vcf/--bcf.\n");
@@ -16252,6 +16267,8 @@ int main(int argc, char** argv) {
           vcf_qual_info.max_dp_haploid = vcf_max_dp_haploid;
           vcf_qual_info.dp_is_lad = vcf_depth_flags >> 1;
           vcf_qual_info.lad_missing_pass = vcf_lad_missing_pass;
+          vcf_qual_info.ft_filter = vcf_gt_filter;
+          vcf_qual_info.ft_exceptions = pc.vcf_gt_filter_exceptions_flattened;
           if (is_vcf) {
             reterr = VcfToPgen(pgenname, (load_params & kfLoadParamsPsam)? psamname : nullptr, const_fid, vcf_dosage_import_field, missing_varid, pc.misc_flags, import_flags, load_filter_log_import_flags, no_samples_ok, is_update_or_impute_sex, !!pc.splitpar_bound2, pc.sort_vars_mode > kSortNone, pc.hard_call_thresh, pc.dosage_erase_thresh, import_dosage_certainty, id_delim, idspace_to, &vcf_qual_info, vcf_half_call, pc.fam_cols, import_max_allele_ct, import_overlong_varids_mode, pc.max_thread_ct, outname, convname_end, &chr_info, &pgen_generated, &psam_generated);
           } else {
@@ -16593,6 +16610,7 @@ int main(int argc, char** argv) {
   free_cond(pc.varid_multi_template_str);
   free_cond(pc.varid_template_str);
   free_cond(pc.var_filter_exceptions_flattened);
+  free_cond(pc.vcf_gt_filter_exceptions_flattened);
   free_cond(pc.pginame);
   if (file_delete_list) {
     do {

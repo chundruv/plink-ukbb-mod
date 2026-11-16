@@ -683,4 +683,9 @@ cd TEST_SPLIT_BLOCK_BOUNDARY
 cd ..
 echo "TEST_SPLIT_BLOCK_BOUNDARY passed."
 
+cd TEST_VCF_GT_FILTER
+./run_tests.sh $d $2 $3 > TEST_VCF_GT_FILTER.log
+cd ..
+echo "TEST_VCF_GT_FILTER passed."
+
 echo "All tests passed."

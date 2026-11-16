@@ -107,6 +107,11 @@ typedef struct VcfImportQualInfoStruct {
   // ('.', or absent for that sample) is not depth-filtered, instead of
   // counting as 0.
   uint32_t lad_missing_pass;
+  // --vcf-gt-filter: no-call genotypes whose FORMAT/FT is not 'PASS', '.', or
+  // one of ft_exceptions (\0-separated, \0\0-terminated; may be nullptr).
+  // VCF only.
+  uint32_t ft_filter;
+  const char* ft_exceptions;
 } VcfImportQualInfo;
 
 HEADER_INLINE uint32_t VcfDepthFilterActive(const VcfImportQualInfo* qual_infop) {
