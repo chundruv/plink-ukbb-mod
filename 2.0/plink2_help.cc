@@ -2582,6 +2582,13 @@ PglErr DispHelp(const char* const* argvk, uint32_t param_ct) {
 "  --vcf-ref-n-missing : Import VCF 'N' REF alleles as missing alleles.  This\n"
 "                        can be appropriate for .ped-derived VCFs.\n"
                );
+    HelpPrint("vcf\0vcf-allow-no-vars\0", &help_ctrl, 0,
+"  --vcf-allow-no-vars : When no variants are imported from the --vcf file, or\n"
+"                        none remain after the main filters, print a warning\n"
+"                        and exit successfully without output, instead of\n"
+"                        erroring out.  Useful when converting many small VCF\n"
+"                        chunks, some of which may have no passing variants.\n"
+               );
     HelpPrint("vcf\0vcf-allow-no-nonvar\0", &help_ctrl, 0,
 "  --vcf-allow-no-nonvar : By default, --vcf without dosage= errors out when\n"
 "                          given a single-sample file with no 0, 0/0, or 0|0 GT\n"

@@ -688,4 +688,9 @@ cd TEST_VCF_GT_FILTER
 cd ..
 echo "TEST_VCF_GT_FILTER passed."
 
+cd TEST_VCF_ALLOW_NO_VARS
+./run_tests.sh $d $2 $3 > TEST_VCF_ALLOW_NO_VARS.log
+cd ..
+echo "TEST_VCF_ALLOW_NO_VARS passed."
+
 echo "All tests passed."

@@ -656,6 +656,10 @@ typedef struct Plink2CmdlineStruct {
   char* pginame;
   char* var_filter_exceptions_flattened;
   char* vcf_gt_filter_exceptions_flattened;
+
+  // --vcf-allow-no-vars also turns 'no variants remaining after main filters'
+  // into a warning and a successful exit without output
+  uint32_t vcf_allow_no_vars;
   char* varid_template_str;
   char* varid_multi_template_str;
   char* varid_multi_nonsnp_template_str;
@@ -1273,7 +1277,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
           logerrprintfww("Error: No variants in %s.\n", pvarname);
           goto Plink2Core_ret_MALFORMED_INPUT;
         }
-        char* write_iter = strcpya_k(g_logbuf, "Error: All ");
+        // --vcf-allow-no-vars: e.g. --var-filter is applied here, after
+        // import, so this case can also remove every imported variant
+        char* write_iter = strcpya(g_logbuf, pcp->vcf_allow_no_vars? "Warning: All " : "Error: All ");
         write_iter = u32toa(raw_variant_ct, write_iter);
         write_iter = strcpya_k(write_iter, " variant");
         if (raw_variant_ct != 1) {
@@ -1290,6 +1296,12 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
             write_iter = strcpya_k(write_iter, " and/or ");
           }
           write_iter = strcpya_k(write_iter, "negative bp coordinates");
+        }
+        if (pcp->vcf_allow_no_vars) {
+          strcpy_k(write_iter, ".  No output generated (--vcf-allow-no-vars).\n");
+          WordWrapB(0);
+          logerrputsb();
+          goto Plink2Core_ret_1;
         }
         strcpy_k(write_iter, ".\n");
         goto Plink2Core_ret_INCONSISTENT_INPUT_WW;
@@ -2868,6 +2880,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
           goto Plink2Core_ret_INCONSISTENT_INPUT;
         }
         if (unlikely(!variant_ct)) {
+          if (pcp->vcf_allow_no_vars) {
+            goto Plink2Core_ret_NO_VARS_OK;
+          }
           logerrputs("Error: No variants remaining after main filters.\n");
           goto Plink2Core_ret_DEGENERATE_DATA;
         }
@@ -2879,7 +2894,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
 
       if (pcp->filter_flags & kfFilterPvarReq) {
         if (unlikely(!variant_ct)) {
-          // do we want this to be conditionally acceptable?
+          if (pcp->vcf_allow_no_vars) {
+            goto Plink2Core_ret_NO_VARS_OK;
+          }
           logerrputs("Error: No variants remaining after main filters.\n");
           goto Plink2Core_ret_DEGENERATE_DATA;
         }
@@ -3721,6 +3738,9 @@ PglErr Plink2Core(const Plink2Cmdline* pcp, MakePlink2Flags make_plink2_flags, c
   Plink2Core_ret_DEGENERATE_DATA:
     reterr = kPglRetDegenerateData;
     break;
+  Plink2Core_ret_NO_VARS_OK:
+    logerrputs("Warning: No variants remaining after main filters.  No output generated\n(--vcf-allow-no-vars).\n");
+    break;
   }
  Plink2Core_ret_1:
   CleanupObligMissingData(&oblig_missing_data);
@@ -4472,6 +4492,7 @@ int main(int argc, char** argv) {
   pc.pginame = nullptr;
   pc.var_filter_exceptions_flattened = nullptr;
   pc.vcf_gt_filter_exceptions_flattened = nullptr;
+  pc.vcf_allow_no_vars = 0;
   pc.varid_template_str = nullptr;
   pc.varid_multi_template_str = nullptr;
   pc.varid_multi_nonsnp_template_str = nullptr;
@@ -15309,6 +15330,13 @@ int main(int argc, char** argv) {
           }
           import_flags |= kfImportVcfRefNMissing;
           goto main_param_zero;
+        } else if (strequal_k_unsafe(flagname_p2, "cf-allow-no-vars")) {
+          if (unlikely(!(xload & kfXloadVcf))) {
+            logerrputs("Error: --vcf-allow-no-vars must be used with --vcf.\n");
+            goto main_ret_INVALID_CMDLINE;
+          }
+          import_flags |= kfImportVcfAllowNoVars;
+          goto main_param_zero;
         } else if (strequal_k_unsafe(flagname_p2, "cf-allow-no-nonvar")) {
           // Don't bother with --bcf, since GATK GenotypeGVCFs only generates
           // VCFs.
@@ -16323,6 +16351,12 @@ int main(int argc, char** argv) {
             goto main_ret_INVALID_CMDLINE;
           }
         }
+        if (reterr == kPglRetSkipped) {
+          // --vcf-allow-no-vars: no variants imported; warning already
+          // printed, exit successfully without output
+          reterr = kPglRetSuccess;
+          goto main_ret_1;
+        }
         if (reterr || (!pc.command_flags1)) {
           goto main_ret_1;
         }
@@ -16452,6 +16486,7 @@ int main(int argc, char** argv) {
         goto main_ret_1;
       }
       BLAS_SET_NUM_THREADS(1);
+      pc.vcf_allow_no_vars = (import_flags / kfImportVcfAllowNoVars) & 1;
       reterr = Plink2Core(&pc, make_plink2_flags, &pmerge_info, pgenname, psamname, pvarname, outname, outname_end, king_cutoff_fprefix, &chr_info, &main_sfmt);
     }
   }

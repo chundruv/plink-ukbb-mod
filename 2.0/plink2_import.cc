@@ -3585,14 +3585,28 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
         *nonref_flags_iter = nonref_word;
       }
     } else if (unlikely(!variant_ct)) {
+      // --vcf-allow-no-vars: warn, remove the .psam written so far, and
+      // return kPglRetSkipped so that the caller exits successfully without
+      // output.
+      const uint32_t allow_no_vars = (import_flags / kfImportVcfAllowNoVars) & 1;
       if (!variant_skip_ct) {
+        if (allow_no_vars) {
+          logerrputs("Warning: No variants in --vcf file.  No output generated (--vcf-allow-no-vars).\n");
+          goto VcfToPgen_ret_NO_VARS_OK;
+        }
         logerrputs("Error: No variants in --vcf file.\n");
         goto VcfToPgen_ret_DEGENERATE_DATA;
       }
-      char* write_iter = strcpya_k(g_logbuf, "Error: All ");
+      char* write_iter = strcpya(g_logbuf, allow_no_vars? "Warning: All " : "Error: All ");
       write_iter = wtoa(variant_skip_ct, write_iter);
       write_iter = strcpya_k(write_iter, " variant(s) in --vcf file excluded by ");
       AppendLoadFilterFlagnames(load_filter_log_import_flags, &write_iter);
+      if (allow_no_vars) {
+        strcpy_k(write_iter, ".  No output generated (--vcf-allow-no-vars).\n");
+        WordWrapB(0);
+        logerrputsb();
+        goto VcfToPgen_ret_NO_VARS_OK;
+      }
       strcpy_k(write_iter, ".\n");
       goto VcfToPgen_ret_INCONSISTENT_INPUT_WW;
     }
@@ -4427,6 +4441,15 @@ PglErr VcfToPgen(const char* vcfname, const char* preexisting_psamname, const ch
     break;
   VcfToPgen_ret_THREAD_CREATE_FAIL:
     reterr = kPglRetThreadCreateFail;
+    break;
+  VcfToPgen_ret_NO_VARS_OK:
+    if (!preexisting_psamname) {
+      snprintf(outname_end, kMaxOutfnameExtBlen, ".psam");
+      unlink(outname);
+    }
+    *pgen_generated_ptr = 0;
+    *psam_generated_ptr = 0;
+    reterr = kPglRetSkipped;
     break;
   VcfToPgen_ret_DEGENERATE_DATA:
     reterr = kPglRetDegenerateData;
